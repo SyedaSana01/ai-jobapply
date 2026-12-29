@@ -45,6 +45,9 @@ app.include_router(core_router)
 app.include_router(tracker_router)
 
 
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+
 @app.get("/api/health")
 def health_check():
     return {
@@ -56,3 +59,8 @@ def health_check():
         "llm_configured": bool(settings.openai_api_key or settings.gemini_api_key),
         "smtp_configured": bool(settings.smtp_host and settings.smtp_user),
     }
+
+
+_FRONTEND_OUT = Path(__file__).resolve().parents[2] / "frontend" / "out"
+if _FRONTEND_OUT.is_dir():
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_OUT), html=True), name="frontend")
