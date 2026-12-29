@@ -186,13 +186,18 @@ def sync_user_workbook(db: Session, user_id: int, action: str = "sync") -> dict[
 
     wb = _get_or_create_workbook(path)
 
-    # Query authoritative DB records
+    # Query authoritative DB records: preserve confirmed/submitted applications and active tracked statuses
     apps = (
         db.query(Application)
-        .filter(Application.user_id == user_id)
+        .filter(
+            Application.user_id == user_id,
+            Application.status != "Application Failed",
+        )
         .order_by(Application.serial_number.asc(), Application.id.asc())
         .all()
     )
+    # Only include records that have been confirmed submitted or explicitly moved past draft validation
+    apps = [a for a in apps if a.automation_state == "submitted" or a.status in ("Applied", "Shortlisted", "Interview Scheduled", "Rejected", "Offer Received", "Withdrawn")]
 
     jobs_by_id = {
         j.id: j

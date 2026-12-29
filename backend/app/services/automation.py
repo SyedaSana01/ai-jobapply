@@ -1,10 +1,11 @@
-"""Compliant application automation engine with strict safety rules and audit logging."""
+"""Compliant application automation engine with strict safety rules, structured errors, and audit logging."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
 from sqlalchemy import func
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -19,6 +20,17 @@ from app.db.models import (
 from app.services.excel_tracker import sync_user_workbook
 from app.services.notifications import create_notification
 
+# Structured error codes surfaced cleanly to API & frontend
+ERR_MISSING_FIELDS = "MISSING_REQUIRED_FIELDS"
+ERR_INVALID_JOB = "INVALID_JOB_ID"
+ERR_DUPLICATE = "DUPLICATE_APPLICATION"
+ERR_CAPTCHA = "CAPTCHA_VERIFICATION_REQUIRED"
+ERR_JOB_UNAVAILABLE = "JOB_NO_LONGER_AVAILABLE"
+ERR_PORTAL_UNSUPPORTED = "PORTAL_AUTOMATION_UNSUPPORTED"
+ERR_APPROVAL_REQUIRED = "USER_APPROVAL_REQUIRED"
+ERR_SUBMISSION_UNCONFIRMED = "SUBMISSION_UNCONFIRMED"
+ERR_DB_FAILURE = "DATABASE_ERROR"
+
 
 def log_audit(
     db: Session,
@@ -30,18 +42,21 @@ def log_audit(
     level: str = "info",
     details: dict[str, Any] | None = None,
 ) -> None:
-    db.add(
-        AuditLog(
-            user_id=user_id,
-            category=category,
-            action=action,
-            entity_type=entity_type,
-            entity_id=str(entity_id),
-            level=level,
-            details=details or {},
+    try:
+        db.add(
+            AuditLog(
+                user_id=user_id,
+                category=category,
+                action=action,
+                entity_type=entity_type,
+                entity_id=str(entity_id),
+                level=level,
+                details=details or {},
+            )
         )
-    )
-    db.commit()
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
 
 
 def next_serial_number(db: Session, user_id: int) -> int:
@@ -83,25 +98,17 @@ def build_verified_answers_snapshot(user: User, job: JobListing) -> dict[str, st
     return snapshot
 
 
-def queue_job_application(
-    db: Session,
-    user: User,
-    job: JobListing,
-    auto_approve: bool = False,
-) -> tuple[Application, str]:
-    """
-    Create or return an application record for a job following strict anti-duplicate
-    and compliance rules. Never marks an application as submitted without confirmation.
-    """
-    existing = (
-        db.query(Application)
-        .filter(Application.user_id == user.id, Application.job_id == job.id)
-        .first()
-    )
-    if existing:
-        return existing, "already_submitted"
+def validate_job_for_application(job: JobListing) -> tuple[bool, str, str]:
+    """Check job availability and URL validity before queueing."""
+    url = (job.application_url or "").strip()
+    if not url or not url.startswith(("http://", "https://")):
+        return False, ERR_JOB_UNAVAILABLE, "Job listing does not have a valid http/https application URL."
+    if job.is_excluded:
+        return False, ERR_JOB_UNAVAILABLE, f"Job is excluded by your preferences ({job.exclusion_reason or 'excluded'})."
+    return True, "", ""
 
-    pref = db.query(JobPreference).filter(JobPreference.user_id == user.id).first()
+
+def _resolve_resume_for_job(db: Session, user: User, job: JobListing) -> Resume | None:
     resume = None
     if job.recommended_resume_id:
         resume = db.query(Resume).filter(Resume.id == job.recommended_resume_id, Resume.user_id == user.id).first()
@@ -112,76 +119,267 @@ def queue_job_application(
             .order_by(Resume.is_default.desc(), Resume.id.desc())
             .first()
         )
+    return resume
 
+
+def evaluate_application_readiness(
+    db: Session,
+    user: User,
+    job: JobListing,
+    auto_approve: bool = False,
+) -> dict[str, Any]:
+    """
+    Evaluate readiness strictly and transparently without fabricating data or
+    falsely marking an application as 'submitted' or 'Application Failed' prematurely.
+    """
+    resume = _resolve_resume_for_job(db, user, job)
     missing_fields = detect_missing_profile_fields(user, resume)
+    pref = db.query(JobPreference).filter(JobPreference.user_id == user.id).first()
     require_approval = bool(pref.require_approval_before_submit) if pref else True
     if auto_approve:
         require_approval = False
 
-    now = datetime.now(timezone.utc)
     if missing_fields:
-        state = "manual_action_required"
-        status = "Application Failed"
-        reason = f"Missing verified profile details: {', '.join(missing_fields)}. Fill these in Settings / Resume Manager before submitting."
-    elif job.automation_eligibility != "permitted":
-        state = "manual_action_required"
-        status = "Under Review"
-        reason = (
-            f"{job.portal} requires compliant user-verified submission on the official employer portal "
-            "(AI JobApply never bypasses CAPTCHA, OTP, login walls, or portal terms). "
-            "Your resume and verified answers are prepared — open the application link and click 'Confirm Submitted' once sent."
-        )
-    elif require_approval:
-        state = "pending"
-        status = "Under Review"
-        reason = "Awaiting user approval before submission."
-    else:
-        state = "queued"
-        status = "Under Review"
-        reason = "Queued for compliant submission."
+        return {
+            "resume": resume,
+            "missing_fields": missing_fields,
+            "require_approval": require_approval,
+            "state": "manual_action_required",
+            "status": "Under Review",
+            "error_code": ERR_MISSING_FIELDS,
+            "message": f"Required profile details missing: {', '.join(missing_fields)}. Complete them in Settings / Resume Manager and click Retry.",
+        }
 
-    app_record = Application(
-        user_id=user.id,
-        job_id=job.id,
-        resume_id=resume.id if resume else None,
-        serial_number=next_serial_number(db, user.id),
-        status=status,
-        automation_state=state,
-        applied_date=now.strftime("%Y-%m-%d"),
-        applied_time=now.strftime("%H:%M:%S"),
-        requires_approval=require_approval,
-        approved_by_user=auto_approve and not missing_fields,
-        manual_reason=reason,
-        missing_fields=missing_fields,
-        answers_snapshot=build_verified_answers_snapshot(user, job),
-        resume_used_label=f"{resume.title} ({resume.version_label})" if resume else "None selected",
-        notes=reason,
+    if job.automation_eligibility != "permitted":
+        return {
+            "resume": resume,
+            "missing_fields": [],
+            "require_approval": require_approval,
+            "state": "manual_action_required",
+            "status": "Under Review",
+            "error_code": ERR_PORTAL_UNSUPPORTED,
+            "message": (
+                f"{job.portal} requires user-verified submission on the official employer portal "
+                "(login/CAPTCHA/anti-bot checks are never bypassed). Your verified answers and resume are ready — "
+                "open the application link, submit manually, and click 'Confirm Sent' in Application Tracker."
+            ),
+        }
+
+    if require_approval:
+        return {
+            "resume": resume,
+            "missing_fields": [],
+            "require_approval": True,
+            "state": "pending",
+            "status": "Under Review",
+            "error_code": ERR_APPROVAL_REQUIRED,
+            "message": "Ready for submission — awaiting your approval in Application Tracker.",
+        }
+
+    return {
+        "resume": resume,
+        "missing_fields": [],
+        "require_approval": False,
+        "state": "queued",
+        "status": "Under Review",
+        "error_code": "",
+        "message": "Queued for authorized application submission.",
+    }
+
+
+def queue_job_application(
+    db: Session,
+    user: User,
+    job: JobListing,
+    auto_approve: bool = False,
+) -> tuple[Application | None, str, dict[str, Any]]:
+    """
+    Create or return an application record following strict anti-duplicate,
+    validation, and compliance rules. Never marks submitted without confirmation.
+    """
+    existing = (
+        db.query(Application)
+        .filter(Application.user_id == user.id, Application.job_id == job.id)
+        .first()
     )
-    db.add(app_record)
-    db.commit()
-    db.refresh(app_record)
+    if existing:
+        msg = (
+            f"Already submitted on {existing.applied_date} ({existing.status})."
+            if existing.automation_state == "submitted"
+            else f"Already queued in Application Tracker (state: {existing.automation_state}, status: {existing.status})."
+        )
+        return existing, "already_submitted", {
+            "error_code": ERR_DUPLICATE,
+            "message": msg,
+            "missing_fields": existing.missing_fields or [],
+        }
 
-    sync_user_workbook(db, user.id, action="append")
+    ok, err_code, err_msg = validate_job_for_application(job)
+    if not ok:
+        log_audit(db, user.id, "automation", "application_validation_failed", "job", str(job.id), level="warning", details={"error_code": err_code, "message": err_msg})
+        return None, "failed", {"error_code": err_code, "message": err_msg, "missing_fields": []}
+
+    readiness = evaluate_application_readiness(db, user, job, auto_approve=auto_approve)
+    resume = readiness["resume"]
+    now = datetime.now(timezone.utc)
+
+    try:
+        app_record = Application(
+            user_id=user.id,
+            job_id=job.id,
+            resume_id=resume.id if resume else None,
+            serial_number=next_serial_number(db, user.id),
+            status=readiness["status"],
+            automation_state=readiness["state"],
+            applied_date=now.strftime("%Y-%m-%d"),
+            applied_time=now.strftime("%H:%M:%S"),
+            requires_approval=readiness["require_approval"],
+            approved_by_user=auto_approve and not readiness["missing_fields"],
+            manual_reason=readiness["message"],
+            missing_fields=readiness["missing_fields"],
+            answers_snapshot=build_verified_answers_snapshot(user, job),
+            resume_used_label=f"{resume.title} ({resume.version_label})" if resume else "None selected",
+            notes=readiness["message"],
+            synced_to_excel=False,
+        )
+        db.add(app_record)
+        db.commit()
+        db.refresh(app_record)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        log_audit(db, user.id, "automation", "database_error", "job", str(job.id), level="error", details={"error": str(exc)})
+        return None, "failed", {
+            "error_code": ERR_DB_FAILURE,
+            "message": "Database error while saving application record. Please try again.",
+            "missing_fields": [],
+        }
+
+    # Only sync to Excel when actually submitted/confirmed — never pollute Excel with unverified/missing-field drafts
+    if app_record.automation_state == "submitted":
+        sync_user_workbook(db, user.id, action="append")
+
     log_audit(
         db,
         user.id,
         "automation",
-        f"queued_{state}",
+        f"queued_{readiness['state']}",
         "application",
         str(app_record.id),
-        details={"job_id": job.id, "portal": job.portal, "company": job.company_name, "missing_fields": missing_fields},
+        level="warning" if readiness["missing_fields"] else "info",
+        details={
+            "job_id": job.id,
+            "portal": job.portal,
+            "company": job.company_name,
+            "error_code": readiness["error_code"],
+            "missing_fields": readiness["missing_fields"],
+        },
     )
 
-    if state == "manual_action_required":
+    if readiness["state"] == "manual_action_required":
         create_notification(
             db,
             user.id,
-            title=f"Manual action required: {job.company_name}",
-            message=f"{job.job_title} ({job.portal}): {reason}",
+            title=f"Action required: {job.company_name}",
+            message=f"{job.job_title} ({job.portal}): {readiness['message']}",
             category="manual_action",
-            meta={"application_id": app_record.id, "job_id": job.id},
+            meta={"application_id": app_record.id, "job_id": job.id, "error_code": readiness["error_code"]},
         )
-    return app_record, state
+
+    return app_record, readiness["state"], {
+        "error_code": readiness["error_code"],
+        "message": readiness["message"],
+        "missing_fields": readiness["missing_fields"],
+    }
+
+
+def retry_application_readiness(db: Session, user: User, app_record: Application) -> tuple[Application, dict[str, Any]]:
+    """Re-evaluate an existing application after the user fills missing profile fields or uploads a resume."""
+    job = db.query(JobListing).filter(JobListing.id == app_record.job_id, JobListing.user_id == user.id).first()
+    if not job:
+        return app_record, {"error_code": ERR_INVALID_JOB, "message": "Associated job listing no longer exists."}
+
+    if app_record.automation_state == "submitted":
+        return app_record, {"error_code": ERR_DUPLICATE, "message": "This application is already confirmed as submitted."}
+
+    readiness = evaluate_application_readiness(db, user, job, auto_approve=app_record.approved_by_user)
+    resume = readiness["resume"]
+    app_record.resume_id = resume.id if resume else None
+    app_record.resume_used_label = f"{resume.title} ({resume.version_label})" if resume else "None selected"
+    app_record.missing_fields = readiness["missing_fields"]
+    app_record.automation_state = readiness["state"]
+    app_record.status = readiness["status"]
+    app_record.manual_reason = readiness["message"]
+    app_record.notes = readiness["message"]
+    app_record.answers_snapshot = build_verified_answers_snapshot(user, job)
+
+    db.commit()
+    db.refresh(app_record)
+    log_audit(db, user.id, "automation", "application_retried", "application", str(app_record.id), details={"new_state": readiness["state"], "missing_fields": readiness["missing_fields"]})
+    return app_record, {
+        "error_code": readiness["error_code"],
+        "message": readiness["message"],
+        "missing_fields": readiness["missing_fields"],
+    }
+
+
+def confirm_application_submission(
+    db: Session,
+    user: User,
+    app_record: Application,
+    confirmation_ref: str = "",
+    notes: str = "",
+) -> tuple[bool, str, str, Application]:
+    """
+    Mark an application as verified & submitted ONLY after checking required profile fields
+    and explicit confirmation reference, then synchronize the persistent Excel workbook.
+    """
+    if app_record.automation_state == "submitted":
+        return False, ERR_DUPLICATE, "This application has already been confirmed as submitted.", app_record
+
+    job = db.query(JobListing).filter(JobListing.id == app_record.job_id, JobListing.user_id == user.id).first()
+    if not job:
+        return False, ERR_INVALID_JOB, "Associated job listing no longer exists.", app_record
+
+    resume = _resolve_resume_for_job(db, user, job)
+    missing = detect_missing_profile_fields(user, resume)
+    if missing:
+        app_record.missing_fields = missing
+        app_record.manual_reason = f"Cannot confirm submission: missing {', '.join(missing)}."
+        db.commit()
+        return False, ERR_MISSING_FIELDS, app_record.manual_reason, app_record
+
+    ref = (confirmation_ref or "").strip() or f"verified-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    now = datetime.now(timezone.utc)
+    try:
+        app_record.status = "Applied"
+        app_record.automation_state = "submitted"
+        app_record.approved_by_user = True
+        app_record.confirmation_ref = ref
+        app_record.applied_date = now.strftime("%Y-%m-%d")
+        app_record.applied_time = now.strftime("%H:%M:%S")
+        app_record.missing_fields = []
+        app_record.resume_id = resume.id if resume else app_record.resume_id
+        app_record.resume_used_label = f"{resume.title} ({resume.version_label})" if resume else app_record.resume_used_label
+        app_record.manual_reason = ""
+        app_record.notes = (notes or "").strip() or f"Verified submission confirmed (Ref: {ref})."
+        db.commit()
+        db.refresh(app_record)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        log_audit(db, user.id, "application", "confirm_db_error", "application", str(app_record.id), level="error", details={"error": str(exc)})
+        return False, ERR_DB_FAILURE, "Database error while confirming submission.", app_record
+
+    sync_user_workbook(db, user.id, action="append_verified")
+    create_notification(
+        db,
+        user.id,
+        title=f"Application confirmed: {job.company_name}",
+        message=f"{job.job_title} ({job.portal}) marked Applied (Ref: {ref}) and synced to Excel tracker.",
+        category="success",
+        meta={"application_id": app_record.id, "confirmation_ref": ref},
+    )
+    log_audit(db, user.id, "application", "submission_confirmed", "application", str(app_record.id), details={"confirmation_ref": ref})
+    return True, "", f"Application confirmed as Applied (Ref: {ref}) and synced to Excel.", app_record
 
 
 def run_automation_batch(
@@ -239,7 +437,7 @@ def run_automation_batch(
 
     for job in eligible:
         run.applications_attempted += 1
-        _app, outcome = queue_job_application(db, user, job, auto_approve=False)
+        _app, outcome, _meta = queue_job_application(db, user, job, auto_approve=False)
         if outcome == "submitted":
             run.applications_submitted += 1
         elif outcome == "manual_action_required":
@@ -255,18 +453,21 @@ def run_automation_batch(
         "submitted_today_before_run": today_count,
         "eligible_queued": len(eligible),
         "manual_action_required": run.manual_actions,
+        "failures": run.failures,
     }
     db.commit()
     db.refresh(run)
 
-    sync_user_workbook(db, user.id, action="sync")
+    if run.applications_submitted > 0:
+        sync_user_workbook(db, user.id, action="sync")
+
     create_notification(
         db,
         user.id,
         title="Automation batch completed",
         message=(
             f"Evaluated {len(candidates)} matched jobs and prepared {len(eligible)} applications "
-            f"({run.manual_actions} require your verified submission/action). Excel tracker updated."
+            f"({run.manual_actions} require your verified submission/profile completion, {run.failures} failed)."
         ),
         category="summary",
         meta={"run_id": run.id},

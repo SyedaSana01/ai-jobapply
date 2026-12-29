@@ -78,13 +78,33 @@ export default function DiscoveryView() {
   }
 
   async function handleQueue(jobId: number) {
+    setMessage("");
     try {
       const res = await apiFetch("/api/applications/queue", {
         method: "POST",
         body: JSON.stringify({ job_ids: [jobId] }),
       });
-      const state = res.results?.[0]?.automation_state || "queued";
-      setMessage(`Application added to tracker (${state}). Excel workbook automatically synchronized.`);
+      const r = res.results?.[0];
+      if (!r) {
+        const errMsg = res.errors?.[0]?.message || "Application could not be queued.";
+        setMessage(`Error: ${errMsg}`);
+        return;
+      }
+      if (r.automation_state === "submitted") {
+        setMessage(`Success: ${r.message || "Application submitted and synced to Excel."}`);
+      } else if (r.automation_state === "already_submitted") {
+        setMessage(`Duplicate prevented: ${r.message || "Already queued or submitted."}`);
+      } else if (r.automation_state === "failed") {
+        setMessage(`Error (${r.error_code || "FAILED"}): ${r.message || "Application failed validation."}`);
+      } else if (r.missing_fields?.length > 0) {
+        setMessage(
+          `Action Required (${r.error_code || "MISSING_FIELDS"}): ${r.message} (Not marked as Applied and not exported to Excel yet.)`
+        );
+      } else {
+        setMessage(
+          `Prepared (${r.automation_state.replace(/_/g, " ")}): ${r.message || "Review in Application Tracker."}`
+        );
+      }
     } catch (err: any) {
       setMessage(`Error: ${err.message}`);
     }

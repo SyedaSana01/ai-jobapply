@@ -28,7 +28,14 @@ from app.db.schemas import (
     RunAutomationRequest,
     SchedulerUpdateRequest,
 )
-from app.services.automation import log_audit, queue_job_application, run_automation_batch
+from sqlalchemy.exc import SQLAlchemyError
+from app.services.automation import (
+    confirm_application_submission,
+    log_audit,
+    queue_job_application,
+    retry_application_readiness,
+    run_automation_batch,
+)
 from app.services.excel_tracker import ALL_STATUSES, create_daily_backup, list_backups, sync_user_workbook
 from app.services.notifications import create_notification
 from app.services.scheduler import sync_user_schedule
@@ -175,14 +182,94 @@ def queue_applications(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if not payload.job_ids:
+        raise HTTPException(status_code=400, detail="Please select at least one valid job to apply.")
+
     results = []
+    errors = []
     for jid in payload.job_ids:
         job = db.query(JobListing).filter(JobListing.id == jid, JobListing.user_id == user.id).first()
         if not job:
+            errors.append({
+                "job_id": jid,
+                "error_code": "INVALID_JOB_ID",
+                "message": f"Job ID {jid} was not found in your workspace.",
+            })
             continue
-        app_rec, state = queue_job_application(db, user, job, auto_approve=payload.auto_approve)
-        results.append({"job_id": jid, "application_id": app_rec.id, "automation_state": state, "status": app_rec.status})
-    return {"queued": len(results), "results": results}
+
+        app_rec, state, meta = queue_job_application(db, user, job, auto_approve=payload.auto_approve)
+        results.append({
+            "job_id": jid,
+            "company_name": job.company_name,
+            "job_title": job.job_title,
+            "portal": job.portal,
+            "application_url": job.application_url,
+            "application_id": app_rec.id if app_rec else None,
+            "automation_state": state,
+            "status": app_rec.status if app_rec else "Application Failed",
+            "error_code": meta.get("error_code", ""),
+            "message": meta.get("message", ""),
+            "missing_fields": meta.get("missing_fields", []),
+            "synced_to_excel": app_rec.synced_to_excel if app_rec else False,
+        })
+
+    if not results and errors:
+        raise HTTPException(status_code=404, detail=errors[0]["message"])
+
+    return {
+        "queued": len([r for r in results if r["automation_state"] != "failed"]),
+        "results": results,
+        "errors": errors,
+    }
+
+
+@router.post("/applications/{app_id}/retry")
+def retry_application(
+    app_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    a = db.query(Application).filter(Application.id == app_id, Application.user_id == user.id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="Application record not found.")
+
+    a, meta = retry_application_readiness(db, user, a)
+    job = db.query(JobListing).filter(JobListing.id == a.job_id).first()
+    return {
+        "application": _serialize_application(a, job),
+        "error_code": meta.get("error_code", ""),
+        "message": meta.get("message", ""),
+        "missing_fields": meta.get("missing_fields", []),
+    }
+
+
+@router.post("/applications/{app_id}/confirm")
+def confirm_application(
+    app_id: int,
+    payload: ApplicationUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    a = db.query(Application).filter(Application.id == app_id, Application.user_id == user.id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="Application record not found.")
+
+    ok, err_code, message, a = confirm_application_submission(
+        db,
+        user,
+        a,
+        confirmation_ref=payload.confirmation_ref or "",
+        notes=payload.notes or "",
+    )
+    if not ok:
+        status_code = 409 if err_code == "DUPLICATE_APPLICATION" else 400
+        raise HTTPException(status_code=status_code, detail=message)
+
+    job = db.query(JobListing).filter(JobListing.id == a.job_id).first()
+    return {
+        "message": message,
+        "application": _serialize_application(a, job),
+    }
 
 
 @router.put("/applications/{app_id}")
@@ -194,23 +281,40 @@ def update_application(
 ):
     a = db.query(Application).filter(Application.id == app_id, Application.user_id == user.id).first()
     if not a:
-        raise HTTPException(status_code=404, detail="Application record not found")
+        raise HTTPException(status_code=404, detail="Application record not found.")
 
     old_status = a.status
     data = payload.model_dump(exclude_unset=True)
     if data.get("status") and data["status"] not in ALL_STATUSES:
         raise HTTPException(status_code=400, detail=f"Invalid status. Allowed: {', '.join(ALL_STATUSES)}")
 
-    # Safety rule: require confirmation_ref or explicit user confirmation before marking submitted
+    # Strict confirmation rule: route submitted transitions through confirm_application_submission
     if data.get("automation_state") == "submitted":
-        a.status = data.get("status") or "Applied"
-        a.approved_by_user = True
-    for k, v in data.items():
-        setattr(a, k, v)
+        ok, err_code, msg, a = confirm_application_submission(
+            db,
+            user,
+            a,
+            confirmation_ref=data.get("confirmation_ref") or "",
+            notes=data.get("notes") or "",
+        )
+        if not ok:
+            status_code = 409 if err_code == "DUPLICATE_APPLICATION" else 400
+            raise HTTPException(status_code=status_code, detail=msg)
+        job = db.query(JobListing).filter(JobListing.id == a.job_id).first()
+        return _serialize_application(a, job)
 
-    db.commit()
-    db.refresh(a)
-    sync_user_workbook(db, user.id, action="update")
+    try:
+        for k, v in data.items():
+            setattr(a, k, v)
+        db.commit()
+        db.refresh(a)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        log_audit(db, user.id, "application", "application_update_db_error", "application", str(app_id), level="error", details={"error": str(exc)})
+        raise HTTPException(status_code=500, detail="Database error while updating application status.")
+
+    if a.status != "Application Failed":
+        sync_user_workbook(db, user.id, action="update")
 
     job = db.query(JobListing).filter(JobListing.id == a.job_id).first()
     if data.get("status") and data["status"] != old_status:
@@ -219,7 +323,7 @@ def update_application(
             db,
             user.id,
             title=f"Status updated: {a.status}",
-            message=f"{job.company_name if job else 'Job'} — {job.job_title if job else ''} moved from '{old_status}' to '{a.status}'. Excel tracker synced.",
+            message=f"{job.company_name if job else 'Job'} — {job.job_title if job else ''} moved from '{old_status}' to '{a.status}'.",
             category=cat,
         )
     log_audit(db, user.id, "application", "application_updated", "application", str(a.id), details=data)

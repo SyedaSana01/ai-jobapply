@@ -1,6 +1,7 @@
 "use client";
 
 const TOKEN_KEY = "ai_jobapply_token";
+const DEFAULT_TIMEOUT_MS = 30000;
 
 export function getToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -19,7 +20,11 @@ export function clearToken() {
   }
 }
 
-export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+export async function apiFetch<T = any>(
+  path: string,
+  options: RequestInit = {},
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
+): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>),
@@ -32,7 +37,21 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new Error("Backend request timed out. Please try again.");
+    }
+    throw new Error("Unable to reach the server. Check your internet connection and try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -40,6 +59,10 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
       msg = err.detail || err.message || msg;
     } catch {
       // ignore non-json error
+    }
+    if (res.status === 401 && !path.startsWith("/api/auth/login") && !path.startsWith("/api/auth/register")) {
+      clearToken();
+      throw new Error("Session expired. Please sign in again.");
     }
     throw new Error(msg);
   }
@@ -51,7 +74,16 @@ export async function downloadExcelFile() {
   const res = await fetch("/api/excel/download", {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
-  if (!res.ok) throw new Error("Failed to download Excel workbook");
+  if (!res.ok) {
+    let msg = "Failed to download Excel workbook.";
+    try {
+      const err = await res.json();
+      msg = err.detail || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
