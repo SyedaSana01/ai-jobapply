@@ -10,14 +10,37 @@ import {
   CheckSquare,
   Zap,
   Filter,
+  CheckCircle2,
+  AlertTriangle,
+  PauseCircle,
+  RefreshCw,
+  X,
+  ClipboardList,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
-export default function DiscoveryView() {
+interface Props {
+  onNavigate?: (tab: string) => void;
+  onApplied?: () => void;
+}
+
+type ModalState =
+  | null
+  | {
+      phase: "processing" | "submitted" | "action_required" | "failed";
+      job: any;
+      result?: any;
+      error?: string;
+    };
+
+export default function DiscoveryView({ onNavigate, onApplied }: Props) {
   const [jobs, setJobs] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [applyingJobId, setApplyingJobId] = useState<number | null>(null);
+  const [recentAppliedIds, setRecentAppliedIds] = useState<Record<number, boolean>>({});
+  const [modal, setModal] = useState<ModalState>(null);
   const [report, setReport] = useState<any>(null);
   const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
@@ -86,45 +109,48 @@ export default function DiscoveryView() {
       });
       const r = res.results?.[0];
       if (!r) {
-        const errMsg = res.errors?.[0]?.message || "Application could not be queued.";
-        setMessage(`Error: ${errMsg}`);
+        setMessage(`Error: ${res.errors?.[0]?.message || "Application could not be queued."}`);
         return;
       }
-      if (r.automation_state === "submitted") {
-        setMessage(`Success: ${r.message || "Application submitted and synced to Excel."}`);
-      } else if (r.automation_state === "already_submitted") {
-        setMessage(`Duplicate prevented: ${r.message || "Already queued or submitted."}`);
-      } else if (r.automation_state === "failed") {
-        setMessage(`Error (${r.error_code || "FAILED"}): ${r.message || "Application failed validation."}`);
-      } else if (r.missing_fields?.length > 0) {
-        setMessage(
-          `Action Required (${r.error_code || "MISSING_FIELDS"}): ${r.message} (Not marked as Applied and not exported to Excel yet.)`
-        );
+      if (r.automation_state === "already_submitted") {
+        setMessage(`Duplicate prevented: ${r.message}`);
       } else {
-        setMessage(
-          `Prepared (${r.automation_state.replace(/_/g, " ")}): ${r.message || "Review in Application Tracker."}`
-        );
+        setMessage(`${r.automation_state.replace(/_/g, " ").toUpperCase()}: ${r.message}`);
       }
+      await loadJobs();
+      onApplied?.();
     } catch (err: any) {
       setMessage(`Error: ${err.message}`);
     }
   }
 
-  async function handleApplyNow(jobId: number) {
+  async function handleApplyNow(job: any) {
+    if (job.already_applied) return;
+    setApplyingJobId(job.id);
+    setModal({ phase: "processing", job });
     setMessage("");
     try {
       const res = await apiFetch("/api/applications/apply-now", {
         method: "POST",
-        body: JSON.stringify({ job_id: jobId }),
+        body: JSON.stringify({ job_id: job.id }),
       });
-      const stepLines = (res.steps || []).map((s: any) => `[${s.status.toUpperCase()}] ${s.step}: ${s.detail}`).join(" • ");
+
       if (res.outcome === "submitted") {
-        setMessage(`SUBMITTED & VERIFIED (${res.confirmation_ref}): ${res.message} — ${stepLines}`);
+        setRecentAppliedIds((prev) => ({ ...prev, [job.id]: true }));
+        setModal({ phase: "submitted", job, result: res });
+      } else if (res.outcome === "already_submitted") {
+        setModal({ phase: "submitted", job, result: res });
+      } else if (res.outcome === "manual_action_required") {
+        setModal({ phase: "action_required", job, result: res });
       } else {
-        setMessage(`${res.outcome.replace(/_/g, " ").toUpperCase()} (${res.error_code || "INFO"}): ${res.message} — ${stepLines}`);
+        setModal({ phase: "failed", job, result: res, error: res.message });
       }
+      await loadJobs();
+      onApplied?.();
     } catch (err: any) {
-      setMessage(`Apply Now error: ${err.message}`);
+      setModal({ phase: "failed", job, error: err.message || "Backend request failed." });
+    } finally {
+      setApplyingJobId(null);
     }
   }
 
@@ -141,13 +167,73 @@ export default function DiscoveryView() {
     }
   }
 
+  function renderApplyButton(j: any) {
+    const isProcessing = applyingJobId === j.id;
+    const isJustApplied = !!recentAppliedIds[j.id];
+    const isAlreadyApplied = !!j.already_applied && !isJustApplied;
+    const needsManual = j.automation_state === "manual_action_required";
+    const isFailed = j.automation_state === "failed" || j.application_status === "Application Failed";
+
+    if (isProcessing) {
+      return (
+        <button disabled className="btn-primary text-xs min-w-[140px]">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Processing...
+        </button>
+      );
+    }
+    if (isJustApplied) {
+      return (
+        <button disabled className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white min-w-[140px]">
+          <CheckCircle2 className="h-3.5 w-3.5" />
+          Applied Successfully
+        </button>
+      );
+    }
+    if (isAlreadyApplied) {
+      return (
+        <button disabled className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 cursor-not-allowed min-w-[140px]">
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+          Already Applied
+        </button>
+      );
+    }
+    if (isFailed) {
+      return (
+        <button onClick={() => handleApplyNow(j)} className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 px-3.5 py-2 text-xs font-medium text-white transition min-w-[140px]">
+          <RefreshCw className="h-3.5 w-3.5" />
+          Retry Application
+        </button>
+      );
+    }
+    if (needsManual) {
+      return (
+        <a
+          href={j.application_url}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 px-3.5 py-2 text-xs font-medium text-white transition min-w-[140px]"
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+          Continue Manually
+        </a>
+      );
+    }
+    return (
+      <button onClick={() => handleApplyNow(j)} className="btn-primary text-xs min-w-[140px]">
+        <Zap className="h-3.5 w-3.5" />
+        Apply Now
+      </button>
+    );
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">AI Job Discovery</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Searches all enabled portals simultaneously, deduplicates across platforms, and ranks jobs 0–100.
+            Searches all enabled portals simultaneously, deduplicates across platforms, ranks jobs 0–100, and executes verified applications.
           </p>
         </div>
         <div className="flex gap-2">
@@ -265,6 +351,12 @@ export default function DiscoveryView() {
               ? "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900"
               : "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700";
 
+          const descSnippet = j.description
+            ? j.description.length > 220
+              ? j.description.slice(0, 220) + "..."
+              : j.description
+            : "No description provided by portal.";
+
           return (
             <div key={j.id} className="card p-4 hover:border-indigo-300 dark:hover:border-indigo-700 transition">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -272,7 +364,7 @@ export default function DiscoveryView() {
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="font-semibold text-base">{j.job_title}</h3>
                     <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${scoreColor}`}>
-                      {j.relevance_score}/100 Match
+                      {Math.round(j.relevance_score)}% Match
                     </span>
                     {j.is_fresher_friendly && (
                       <span className="inline-flex rounded-full bg-amber-50 border border-amber-200 text-amber-700 px-2 py-0.5 text-[11px] font-medium dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-300">
@@ -285,15 +377,16 @@ export default function DiscoveryView() {
                       </span>
                     )}
                   </div>
-                  <div className="text-sm text-slate-600 dark:text-slate-300">
-                    <span className="font-medium">{j.company_name}</span> • {j.portal} • {j.location} ({j.work_mode})
+                  <div className="text-sm text-slate-700 dark:text-slate-200">
+                    <span className="font-semibold">{j.company_name}</span> • <span className="text-indigo-600 dark:text-indigo-400 font-medium">{j.portal}</span> • {j.location} ({j.work_mode})
                   </div>
-                  <div className="flex flex-wrap gap-3 text-xs text-slate-500">
-                    <span>Salary: {j.salary_raw}</span>
-                    <span>Type: {j.employment_type}</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+                    <span>Salary: <strong className="text-slate-700 dark:text-slate-300">{j.salary_raw}</strong></span>
+                    <span>Type: <strong className="text-slate-700 dark:text-slate-300">{j.employment_type}</strong></span>
                     <span>Exp: {j.experience_required}</span>
                     {j.posting_date && <span>Posted: {j.posting_date}</span>}
                   </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed pt-0.5">{descSnippet}</p>
                   {j.matched_skills?.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       {j.matched_skills.map((s: string) => (
@@ -304,25 +397,180 @@ export default function DiscoveryView() {
                     </div>
                   )}
                 </div>
-                <div className="flex flex-col sm:flex-row gap-2 shrink-0">
-                  <a href={j.application_url} target="_blank" rel="noreferrer" className="btn-secondary text-xs">
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Open Link
-                  </a>
-                  <button onClick={() => handleApplyNow(j.id)} className="btn-primary text-xs">
-                    <Zap className="h-3.5 w-3.5" />
-                    Apply Now
-                  </button>
-                  <button onClick={() => handleQueue(j.id)} className="btn-secondary text-xs">
-                    <CheckSquare className="h-3.5 w-3.5" />
-                    Queue
-                  </button>
+                <div className="flex flex-col gap-2 shrink-0">
+                  {renderApplyButton(j)}
+                  <div className="flex gap-2">
+                    <a href={j.application_url} target="_blank" rel="noreferrer" className="btn-secondary text-xs flex-1 py-1.5">
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Open
+                    </a>
+                    {!j.already_applied && (
+                      <button onClick={() => handleQueue(j.id)} className="btn-secondary text-xs flex-1 py-1.5">
+                        <CheckSquare className="h-3.5 w-3.5" />
+                        Queue
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
           );
         })}
       </div>
+
+      {/* Real-Time Application Status Pop-up Modal */}
+      {modal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="card w-full max-w-lg p-6 space-y-4 shadow-2xl relative">
+            {modal.phase !== "processing" && (
+              <button
+                onClick={() => setModal(null)}
+                className="absolute right-4 top-4 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            )}
+
+            {/* State 1: Processing */}
+            {modal.phase === "processing" && (
+              <div className="py-6 text-center space-y-3">
+                <Loader2 className="h-10 w-10 text-indigo-600 animate-spin mx-auto" />
+                <h3 className="text-lg font-semibold">Your application is being processed...</h3>
+                <p className="text-sm text-slate-500">
+                  Verifying eligibility, loading your resume, opening <strong>{modal.job.company_name}</strong> ({modal.job.portal}), detecting form fields, and checking confirmation.
+                </p>
+              </div>
+            )}
+
+            {/* State 2: Successfully Applied */}
+            {modal.phase === "submitted" && (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 p-4">
+                  <CheckCircle2 className="h-6 w-6 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-base font-bold text-emerald-900 dark:text-emerald-200">
+                      {modal.result?.outcome === "already_submitted" ? "Already Applied" : "Application Submitted Successfully!"}
+                    </h3>
+                    <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-0.5">
+                      {modal.result?.message || "Verified and saved to your Application Tracker & Excel workbook."}
+                    </p>
+                  </div>
+                </div>
+
+                <dl className="grid grid-cols-2 gap-3 text-sm bg-slate-50 dark:bg-slate-800/50 rounded-lg p-4">
+                  <div>
+                    <dt className="text-xs text-slate-500">Company Name</dt>
+                    <dd className="font-semibold">{modal.result?.company_name || modal.job.company_name}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-500">Job Role</dt>
+                    <dd className="font-semibold">{modal.result?.job_role || modal.job.job_title}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-500">Application Date</dt>
+                    <dd className="font-medium">{modal.result?.applied_date || "Today"}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-500">Application Time</dt>
+                    <dd className="font-medium">{modal.result?.applied_time || "—"}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-slate-500">Job Portal</dt>
+                    <dd className="font-medium">{modal.result?.portal || modal.job.portal}</dd>
+                  </div>
+                  {modal.result?.confirmation_ref && (
+                    <div>
+                      <dt className="text-xs text-slate-500">Application Reference</dt>
+                      <dd className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">{modal.result.confirmation_ref}</dd>
+                    </div>
+                  )}
+                </dl>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button onClick={() => setModal(null)} className="btn-secondary">Close</button>
+                  <button
+                    onClick={() => {
+                      setModal(null);
+                      onNavigate?.("tracker");
+                    }}
+                    className="btn-primary"
+                  >
+                    <ClipboardList className="h-4 w-4" />
+                    View Application Tracker
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* State 3: Action Required */}
+            {modal.phase === "action_required" && (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 p-4">
+                  <PauseCircle className="h-6 w-6 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-base font-bold text-amber-900 dark:text-amber-200">
+                      Your application needs your attention.
+                    </h3>
+                    <p className="text-xs text-amber-800 dark:text-amber-300 mt-1 leading-relaxed">
+                      {modal.result?.message}
+                    </p>
+                  </div>
+                </div>
+
+                {modal.result?.missing_fields?.length > 0 && (
+                  <div className="text-xs bg-slate-50 dark:bg-slate-800/60 rounded-lg p-3">
+                    <strong className="block mb-1">Missing Required Profile Fields:</strong>
+                    <ul className="list-disc pl-5 space-y-0.5 text-slate-600 dark:text-slate-300">
+                      {modal.result.missing_fields.map((f: string) => <li key={f}>{f}</li>)}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap justify-end gap-2 pt-1">
+                  <button onClick={() => { setModal(null); onNavigate?.("tracker"); }} className="btn-secondary">
+                    <ClipboardList className="h-4 w-4" />
+                    View Application Tracker
+                  </button>
+                  <a
+                    href={modal.result?.application_url || modal.job.application_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-primary bg-amber-600 hover:bg-amber-700"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    Continue Manually
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {/* State 4: Failed */}
+            {modal.phase === "failed" && (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 p-4">
+                  <AlertTriangle className="h-6 w-6 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-base font-bold text-rose-900 dark:text-rose-200">
+                      Application submission unsuccessful.
+                    </h3>
+                    <p className="text-xs text-rose-800 dark:text-rose-300 mt-1">
+                      {modal.error || modal.result?.message || "An unexpected error occurred."}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button onClick={() => setModal(null)} className="btn-secondary">Close</button>
+                  <button onClick={() => handleApplyNow(modal.job)} className="btn-primary bg-rose-600 hover:bg-rose-700">
+                    <RefreshCw className="h-4 w-4" />
+                    Retry Application
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

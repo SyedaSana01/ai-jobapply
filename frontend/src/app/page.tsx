@@ -192,7 +192,7 @@ export default function HomePage() {
 
         <main className="flex-1 p-5 md:p-8 max-w-7xl w-full mx-auto">
           {tab === "dashboard" && <DashboardView onNavigate={setTab} />}
-          {tab === "discovery" && <DiscoveryView />}
+          {tab === "discovery" && <DiscoveryView onNavigate={setTab} onApplied={refreshUnread} />}
           {tab === "preferences" && <PreferencesView />}
           {tab === "portals" && <PortalsView />}
           {tab === "automation" && <AutomationView />}

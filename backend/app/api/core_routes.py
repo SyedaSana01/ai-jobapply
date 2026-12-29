@@ -299,7 +299,26 @@ def list_jobs(
         .limit(limit)
         .all()
     )
-    return {"total": total, "items": [_serialize_job(j) for j in items]}
+    from app.db.models import Application
+
+    apps_by_job = {}
+    if items:
+        jids = [j.id for j in items]
+        for a in db.query(Application).filter(Application.user_id == user.id, Application.job_id.in_(jids)).all():
+            apps_by_job[a.job_id] = a
+
+    serialized = []
+    for j in items:
+        data = _serialize_job(j)
+        app_rec = apps_by_job.get(j.id)
+        data["application_id"] = app_rec.id if app_rec else None
+        data["application_status"] = app_rec.status if app_rec else None
+        data["automation_state"] = app_rec.automation_state if app_rec else None
+        data["already_applied"] = bool(app_rec and app_rec.automation_state == "submitted")
+        data["confirmation_ref"] = app_rec.confirmation_ref if app_rec else ""
+        serialized.append(data)
+
+    return {"total": total, "items": serialized}
 
 
 @router.post("/jobs/discover")

@@ -487,6 +487,7 @@ def execute_real_application(
     Submit form -> Verify confirmation -> Save DB -> Sync Excel (only if verified).
     """
     from app.services.form_automation import run_form_automation, _step
+    from app.services.dedup import canonical_url
 
     steps: list[dict[str, str]] = []
     existing = (
@@ -494,19 +495,39 @@ def execute_real_application(
         .filter(Application.user_id == user.id, Application.job_id == job.id)
         .first()
     )
+    if not existing and job.application_url:
+        target_canon = canonical_url(job.application_url)
+        submitted_apps = (
+            db.query(Application, JobListing.application_url)
+            .join(JobListing, Application.job_id == JobListing.id)
+            .filter(Application.user_id == user.id, Application.automation_state == "submitted")
+            .all()
+        )
+        for app_rec, app_url in submitted_apps:
+            if app_url and canonical_url(app_url) == target_canon:
+                existing = app_rec
+                break
+
     if existing and existing.automation_state == "submitted":
-        msg = f"Already submitted on {existing.applied_date} (Ref: {existing.confirmation_ref})."
+        msg = f"Already submitted on {existing.applied_date} at {existing.applied_time} (Ref: {existing.confirmation_ref})."
         steps.append(_step("Duplicate check", "paused", msg))
         return {
             "outcome": "already_submitted",
             "error_code": ERR_DUPLICATE,
             "message": msg,
+            "company_name": job.company_name,
+            "job_role": job.job_title,
+            "portal": job.portal,
+            "applied_date": existing.applied_date,
+            "applied_time": existing.applied_time,
+            "application_url": job.application_url,
+            "confirmation_ref": existing.confirmation_ref or "",
             "application_id": existing.id,
             "status": existing.status,
             "synced_to_excel": existing.synced_to_excel,
             "steps": steps,
         }
-    steps.append(_step("Duplicate check", "passed", "No prior confirmed submission for this job."))
+    steps.append(_step("Duplicate check", "passed", "No prior confirmed submission for this job or URL."))
 
     ok, err_code, err_msg = validate_job_for_application(job)
     if not ok:
@@ -648,6 +669,12 @@ def execute_real_application(
         "outcome": outcome,
         "error_code": result.get("error_code", ""),
         "message": result["message"],
+        "company_name": job.company_name,
+        "job_role": job.job_title,
+        "portal": job.portal,
+        "applied_date": existing.applied_date,
+        "applied_time": existing.applied_time,
+        "application_url": job.application_url,
         "confirmation_ref": result.get("confirmation_ref", ""),
         "missing_fields": result.get("missing_fields", []),
         "application_id": existing.id,
