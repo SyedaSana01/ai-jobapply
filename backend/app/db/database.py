@@ -1,6 +1,7 @@
 """Database engine and session management (SQLite default, PostgreSQL ready)."""
 
 from collections.abc import Generator
+import sys
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
@@ -12,6 +13,12 @@ settings.ensure_dirs()
 connect_args = {}
 if settings.database_url.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
+    try:
+        import sqlite3  # noqa: F401
+    except ImportError:
+        import pysqlite3  # type: ignore
+        sys.modules["sqlite3"] = pysqlite3
+        sys.modules["sqlite3.dbapi2"] = pysqlite3
 
 engine = create_engine(
     settings.database_url,

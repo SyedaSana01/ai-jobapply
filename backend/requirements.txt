@@ -13,3 +13,4 @@ python-multipart>=0.0.12
 python-dotenv>=1.0.1
 email-validator>=2.2.0
 beautifulsoup4>=4.12.3
+pysqlite3-binary>=0.5.3; sys_platform == "linux"
