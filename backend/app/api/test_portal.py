@@ -148,3 +148,30 @@ async def test_apply_submit(
 </html>""",
         status_code=200,
     )
+
+
+@router.get("/test-apply/captcha", response_class=HTMLResponse)
+def test_apply_captcha():
+    """Controlled test page containing a simulated CAPTCHA marker to verify automation pauses safely."""
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Verification Required</title></head>
+<body>
+  <h1>Verify you are human</h1>
+  <div class="g-recaptcha" data-sitekey="test-sandbox-key"></div>
+  <p>Sandbox CAPTCHA challenge marker for automation pause testing.</p>
+</body></html>"""
+
+
+@router.get("/test-apply/auth", response_class=HTMLResponse)
+def test_apply_auth():
+    """Controlled test page containing a login form to verify automation pauses for authentication."""
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Sign In Required</title></head>
+<body>
+  <h1>Sign in to continue your application</h1>
+  <form method="POST" action="/test-apply/auth">
+    <input type="email" name="email" placeholder="Email" required />
+    <input type="password" name="password" placeholder="Password" required />
+    <button type="submit">Sign In</button>
+  </form>
+</body></html>"""

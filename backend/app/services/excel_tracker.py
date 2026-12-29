@@ -30,10 +30,11 @@ TRACKER_COLUMNS = [
     "Job Application URL",
     "Application Status",
     "Resume Used",
+    "Application Reference",
     "Additional Notes",
 ]
 
-COLUMN_WIDTHS = [14, 24, 30, 20, 16, 14, 20, 22, 13, 16, 20, 42, 20, 26, 36]
+COLUMN_WIDTHS = [14, 24, 30, 20, 16, 14, 20, 22, 13, 16, 20, 42, 20, 26, 24, 36]
 
 HEADER_FILL = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True, name="Calibri", size=11)
@@ -230,6 +231,7 @@ def sync_user_workbook(db: Session, user_id: int, action: str = "sync") -> dict[
             job.application_url if job else "",
             app.status,
             app.resume_used_label or "Default Resume",
+            app.confirmation_ref or "",
             app.notes or app.manual_reason or "",
         ]
         tracker_rows.append(row_data)
@@ -237,7 +239,7 @@ def sync_user_workbook(db: Session, user_id: int, action: str = "sync") -> dict[
         for col_idx in range(1, len(TRACKER_COLUMNS) + 1):
             c = ws.cell(row=row_idx, column=col_idx)
             c.border = THIN_BORDER
-            c.alignment = Alignment(vertical="center", wrap_text=(col_idx in (2, 3, 15)))
+            c.alignment = Alignment(vertical="center", wrap_text=(col_idx in (2, 3, 16)))
             if col_idx == 1:
                 c.alignment = Alignment(horizontal="center", vertical="center")
             elif col_idx == 12 and row_data[11]:

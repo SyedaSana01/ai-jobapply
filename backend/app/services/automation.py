@@ -488,8 +488,41 @@ def execute_real_application(
     """
     from app.services.form_automation import run_form_automation, _step
     from app.services.dedup import canonical_url
+    from app.db.models import AutomationTask
+    import uuid
 
     steps: list[dict[str, str]] = []
+    idempotency_key = f"u{user.id}-j{job.id}"
+    task = db.query(AutomationTask).filter(AutomationTask.idempotency_key == idempotency_key).first()
+    if task:
+        task.retry_count = (task.retry_count or 0) + 1
+        task.current_stage = "duplicate_check"
+        task.started_at = datetime.now(timezone.utc)
+        task.final_status = "running"
+    else:
+        task = AutomationTask(
+            task_id=f"task-{uuid.uuid4().hex[:12]}",
+            user_id=user.id,
+            job_id=job.id,
+            platform=job.portal,
+            idempotency_key=idempotency_key,
+            current_stage="duplicate_check",
+            final_status="running",
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(task)
+    db.commit()
+    db.refresh(task)
+
+    def _finish_task(final_status: str, stage: str, err_code: str = "", err_msg: str = ""):
+        task.final_status = final_status
+        task.current_stage = stage
+        task.error_code = err_code
+        task.error_message = err_msg
+        task.completed_at = datetime.now(timezone.utc)
+        task.steps_log = steps
+        db.commit()
+
     existing = (
         db.query(Application)
         .filter(Application.user_id == user.id, Application.job_id == job.id)
@@ -511,7 +544,9 @@ def execute_real_application(
     if existing and existing.automation_state == "submitted":
         msg = f"Already submitted on {existing.applied_date} at {existing.applied_time} (Ref: {existing.confirmation_ref})."
         steps.append(_step("Duplicate check", "paused", msg))
+        _finish_task("already_submitted", "duplicate_check", ERR_DUPLICATE, msg)
         return {
+            "task_id": task.task_id,
             "outcome": "already_submitted",
             "error_code": ERR_DUPLICATE,
             "message": msg,
@@ -532,7 +567,9 @@ def execute_real_application(
     ok, err_code, err_msg = validate_job_for_application(job)
     if not ok:
         steps.append(_step("Eligibility & URL validation", "failed", err_msg))
+        _finish_task("failed", "validation", err_code, err_msg)
         return {
+            "task_id": task.task_id,
             "outcome": "failed",
             "error_code": err_code,
             "message": err_msg,
@@ -568,7 +605,9 @@ def execute_real_application(
             db.add(existing)
             db.commit()
             db.refresh(existing)
+        _finish_task("manual_action_required", "profile_validation", ERR_MISSING_FIELDS, msg)
         return {
+            "task_id": task.task_id,
             "outcome": "manual_action_required",
             "error_code": ERR_MISSING_FIELDS,
             "message": msg,
@@ -665,7 +704,10 @@ def execute_real_application(
         },
     )
 
+    _finish_task(outcome, "completed" if outcome == "submitted" else outcome, result.get("error_code", ""), result["message"])
+
     return {
+        "task_id": task.task_id,
         "outcome": outcome,
         "error_code": result.get("error_code", ""),
         "message": result["message"],

@@ -92,6 +92,7 @@ def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+    month_ago = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
 
     submitted_total = sum(1 for a in apps if a.automation_state == "submitted" or a.status == "Applied")
     pending_total = sum(1 for a in apps if a.automation_state in ("pending", "queued", "manual_action_required"))
@@ -102,6 +103,7 @@ def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(
 
     daily_count = sum(1 for a in apps if a.applied_date == today)
     weekly_count = sum(1 for a in apps if a.applied_date >= week_ago)
+    monthly_count = sum(1 for a in apps if a.applied_date >= month_ago)
 
     portal_counts: dict[str, int] = {}
     status_counts: dict[str, int] = {s: 0 for s in ALL_STATUSES}
@@ -134,6 +136,7 @@ def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(
             "offers_received": offers_total,
             "daily_application_count": daily_count,
             "weekly_application_count": weekly_count,
+            "monthly_application_count": monthly_count,
         },
         "platform_distribution": [{"portal": k, "count": v} for k, v in sorted(portal_counts.items(), key=lambda x: -x[1])],
         "status_distribution": [{"status": k, "count": v} for k, v in status_counts.items() if v > 0],
@@ -473,6 +476,14 @@ def get_automation_monitor(user: User = Depends(get_current_user), db: Session =
         .limit(40)
         .all()
     )
+    from app.db.models import AutomationTask
+    tasks = (
+        db.query(AutomationTask)
+        .filter(AutomationTask.user_id == user.id)
+        .order_by(AutomationTask.started_at.desc())
+        .limit(25)
+        .all()
+    )
     pw = get_playwright_status()
     return {
         "engine_status": "operational",
@@ -491,10 +502,27 @@ def get_automation_monitor(user: User = Depends(get_current_user), db: Session =
             "submitted": sum(1 for a in apps if a.automation_state == "submitted"),
             "failed": sum(1 for a in apps if a.automation_state == "failed" or a.status == "Application Failed"),
             "manual_action_required": sum(1 for a in apps if a.automation_state == "manual_action_required"),
+            "total_retries": sum(t.retry_count or 0 for t in tasks),
+            "tasks_queued": len(tasks),
         },
         "last_execution": last_run.started_at.isoformat() if last_run and last_run.started_at else None,
         "next_scheduled_execution": sched.next_run_at.isoformat() if sched and sched.next_run_at else None,
         "daily_target": sched.daily_target if sched else 50,
+        "tasks": [
+            {
+                "task_id": t.task_id,
+                "job_id": t.job_id,
+                "platform": t.platform,
+                "current_stage": t.current_stage,
+                "final_status": t.final_status,
+                "retry_count": t.retry_count,
+                "error_code": t.error_code or "",
+                "error_message": t.error_message or "",
+                "started_at": t.started_at.isoformat() if t.started_at else None,
+                "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+            }
+            for t in tasks
+        ],
         "activity_log": [
             {
                 "id": l.id,
@@ -507,6 +535,21 @@ def get_automation_monitor(user: User = Depends(get_current_user), db: Session =
             for l in logs
         ],
     }
+
+
+@router.get("/automation/monitor/stream")
+async def stream_automation_monitor(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Server-Sent Events (SSE) snapshot stream for real-time Automation Monitor updates."""
+    import asyncio
+    import json
+    from fastapi.responses import StreamingResponse
+
+    async def event_gen():
+        payload = get_automation_monitor(user=user, db=db)
+        yield f"data: {json.dumps(payload)}\n\n"
+        await asyncio.sleep(0.1)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 # --- Excel Reports ---

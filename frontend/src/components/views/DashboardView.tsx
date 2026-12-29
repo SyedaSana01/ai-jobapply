@@ -92,6 +92,7 @@ export default function DashboardView({ onNavigate }: Props) {
           <p className="text-sm text-slate-500 dark:text-slate-400">
             Daily: <span className="font-semibold text-slate-900 dark:text-white">{k.daily_application_count ?? 0}</span> •
             Weekly: <span className="font-semibold text-slate-900 dark:text-white">{k.weekly_application_count ?? 0}</span> •
+            Monthly: <span className="font-semibold text-slate-900 dark:text-white">{k.monthly_application_count ?? 0}</span> •
             Total Tracked: <span className="font-semibold text-slate-900 dark:text-white">{k.total_tracked ?? 0}</span>
           </p>
         </div>

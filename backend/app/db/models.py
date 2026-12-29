@@ -262,6 +262,26 @@ class AutomationRun(Base):
     error_log = Column(Text, default="")
 
 
+class AutomationTask(Base):
+    __tablename__ = "automation_tasks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(String(64), unique=True, index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id = Column(Integer, ForeignKey("job_listings.id", ondelete="CASCADE"), nullable=False, index=True)
+    platform = Column(String(100), nullable=False)
+    idempotency_key = Column(String(128), unique=True, index=True, nullable=False)
+    current_stage = Column(String(100), default="queued", nullable=False)
+    started_at = Column(DateTime, default=utcnow, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    retry_count = Column(Integer, default=0, nullable=False)
+    max_retries = Column(Integer, default=3, nullable=False)
+    error_code = Column(String(64), default="")
+    error_message = Column(Text, default="")
+    final_status = Column(String(50), default="running", nullable=False, index=True)
+    steps_log = Column(JSON, default=list)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 

@@ -163,6 +163,44 @@ export default function MonitorView() {
         </div>
       )}
 
+      {/* Persistent Automation Task Queue */}
+      <div className="card overflow-hidden">
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <span className="font-semibold text-sm">Persistent Automation Task Queue</span>
+          <span className="text-xs text-slate-500">Total retries: <strong>{m.total_retries ?? 0}</strong></span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 dark:bg-slate-800/50 text-left uppercase text-slate-500">
+              <tr>
+                <th className="px-4 py-2.5">Task ID</th>
+                <th className="px-4 py-2.5">Platform</th>
+                <th className="px-4 py-2.5">Stage</th>
+                <th className="px-4 py-2.5">Retries</th>
+                <th className="px-4 py-2.5">Status</th>
+                <th className="px-4 py-2.5">Error / Code</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {(data?.tasks || []).length === 0 ? (
+                <tr><td colSpan={6} className="px-4 py-6 text-center text-slate-400">No tasks queued yet.</td></tr>
+              ) : (
+                data.tasks.map((t: any) => (
+                  <tr key={t.task_id}>
+                    <td className="px-4 py-2 font-mono">{t.task_id}</td>
+                    <td className="px-4 py-2">{t.platform}</td>
+                    <td className="px-4 py-2">{t.current_stage}</td>
+                    <td className="px-4 py-2">{t.retry_count}</td>
+                    <td className="px-4 py-2 capitalize font-medium">{t.final_status.replace(/_/g, " ")}</td>
+                    <td className="px-4 py-2 text-slate-500">{t.error_code || "—"}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {/* Real Chronological Activity Log */}
       <div className="card overflow-hidden">
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 font-semibold text-sm">
