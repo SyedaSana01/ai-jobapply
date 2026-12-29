@@ -110,6 +110,24 @@ export default function DiscoveryView() {
     }
   }
 
+  async function handleApplyNow(jobId: number) {
+    setMessage("");
+    try {
+      const res = await apiFetch("/api/applications/apply-now", {
+        method: "POST",
+        body: JSON.stringify({ job_id: jobId }),
+      });
+      const stepLines = (res.steps || []).map((s: any) => `[${s.status.toUpperCase()}] ${s.step}: ${s.detail}`).join(" • ");
+      if (res.outcome === "submitted") {
+        setMessage(`SUBMITTED & VERIFIED (${res.confirmation_ref}): ${res.message} — ${stepLines}`);
+      } else {
+        setMessage(`${res.outcome.replace(/_/g, " ").toUpperCase()} (${res.error_code || "INFO"}): ${res.message} — ${stepLines}`);
+      }
+    } catch (err: any) {
+      setMessage(`Apply Now error: ${err.message}`);
+    }
+  }
+
   async function handleImport(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -291,9 +309,13 @@ export default function DiscoveryView() {
                     <ExternalLink className="h-3.5 w-3.5" />
                     Open Link
                   </a>
-                  <button onClick={() => handleQueue(j.id)} className="btn-primary text-xs">
+                  <button onClick={() => handleApplyNow(j.id)} className="btn-primary text-xs">
+                    <Zap className="h-3.5 w-3.5" />
+                    Apply Now
+                  </button>
+                  <button onClick={() => handleQueue(j.id)} className="btn-secondary text-xs">
                     <CheckSquare className="h-3.5 w-3.5" />
-                    Queue &amp; Track
+                    Queue
                   </button>
                 </div>
               </div>

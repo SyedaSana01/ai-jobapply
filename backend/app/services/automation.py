@@ -473,3 +473,185 @@ def run_automation_batch(
         meta={"run_id": run.id},
     )
     return run
+
+
+def execute_real_application(
+    db: Session,
+    user: User,
+    job: JobListing,
+) -> dict[str, Any]:
+    """
+    Execute the REAL end-to-end application automation workflow for a single job:
+    Duplicate check -> URL validation -> Profile/Resume resolution ->
+    Open URL -> CAPTCHA/Auth check -> Form detection -> Field mapping & Resume upload ->
+    Submit form -> Verify confirmation -> Save DB -> Sync Excel (only if verified).
+    """
+    from app.services.form_automation import run_form_automation, _step
+
+    steps: list[dict[str, str]] = []
+    existing = (
+        db.query(Application)
+        .filter(Application.user_id == user.id, Application.job_id == job.id)
+        .first()
+    )
+    if existing and existing.automation_state == "submitted":
+        msg = f"Already submitted on {existing.applied_date} (Ref: {existing.confirmation_ref})."
+        steps.append(_step("Duplicate check", "paused", msg))
+        return {
+            "outcome": "already_submitted",
+            "error_code": ERR_DUPLICATE,
+            "message": msg,
+            "application_id": existing.id,
+            "status": existing.status,
+            "synced_to_excel": existing.synced_to_excel,
+            "steps": steps,
+        }
+    steps.append(_step("Duplicate check", "passed", "No prior confirmed submission for this job."))
+
+    ok, err_code, err_msg = validate_job_for_application(job)
+    if not ok:
+        steps.append(_step("Eligibility & URL validation", "failed", err_msg))
+        return {
+            "outcome": "failed",
+            "error_code": err_code,
+            "message": err_msg,
+            "application_id": existing.id if existing else None,
+            "status": "Application Failed",
+            "synced_to_excel": False,
+            "steps": steps,
+        }
+    steps.append(_step("Eligibility & URL validation", "passed", f"Target URL valid: {job.application_url}"))
+
+    resume = _resolve_resume_for_job(db, user, job)
+    missing_profile = detect_missing_profile_fields(user, resume)
+    if missing_profile:
+        msg = f"Missing required profile fields before opening form: {', '.join(missing_profile)}."
+        steps.append(_step("Load verified profile & resume", "paused", msg))
+        if not existing:
+            now = datetime.now(timezone.utc)
+            existing = Application(
+                user_id=user.id,
+                job_id=job.id,
+                resume_id=resume.id if resume else None,
+                serial_number=next_serial_number(db, user.id),
+                status="Under Review",
+                automation_state="manual_action_required",
+                applied_date=now.strftime("%Y-%m-%d"),
+                applied_time=now.strftime("%H:%M:%S"),
+                manual_reason=msg,
+                missing_fields=missing_profile,
+                resume_used_label=f"{resume.title} ({resume.version_label})" if resume else "None selected",
+                notes=msg,
+                synced_to_excel=False,
+            )
+            db.add(existing)
+            db.commit()
+            db.refresh(existing)
+        return {
+            "outcome": "manual_action_required",
+            "error_code": ERR_MISSING_FIELDS,
+            "message": msg,
+            "missing_fields": missing_profile,
+            "application_id": existing.id,
+            "status": existing.status,
+            "synced_to_excel": False,
+            "steps": steps,
+        }
+    steps.append(
+        _step(
+            "Load verified profile & resume",
+            "passed",
+            f"Candidate: {user.full_name} | Resume: {resume.title} ({resume.version_label})",
+        )
+    )
+
+    # Execute actual HTTP/HTML form opening, detection, filling, upload, submit, and confirmation check
+    result = run_form_automation(job.application_url, user=user, resume=resume, job=job)
+    steps.extend(result.get("steps", []))
+
+    outcome = result["outcome"]
+    now = datetime.now(timezone.utc)
+    if not existing:
+        existing = Application(
+            user_id=user.id,
+            job_id=job.id,
+            resume_id=resume.id,
+            serial_number=next_serial_number(db, user.id),
+            applied_date=now.strftime("%Y-%m-%d"),
+            applied_time=now.strftime("%H:%M:%S"),
+        )
+        db.add(existing)
+
+    existing.resume_id = resume.id
+    existing.resume_used_label = f"{resume.title} ({resume.version_label})"
+    existing.answers_snapshot = build_verified_answers_snapshot(user, job)
+    existing.applied_date = now.strftime("%Y-%m-%d")
+    existing.applied_time = now.strftime("%H:%M:%S")
+    existing.missing_fields = result.get("missing_fields", [])
+
+    if outcome == "submitted":
+        existing.status = "Applied"
+        existing.automation_state = "submitted"
+        existing.approved_by_user = True
+        existing.confirmation_ref = result.get("confirmation_ref", "")
+        existing.manual_reason = ""
+        existing.notes = result["message"]
+        db.commit()
+        db.refresh(existing)
+        steps.append(_step("Save to database", "passed", f"Recorded Application #{existing.serial_number} as Applied."))
+
+        sync_info = sync_user_workbook(db, user.id, action="append_verified")
+        steps.append(_step("Synchronize Excel tracker", "passed", f"Updated {sync_info['filename']} ({sync_info['total_rows']} verified row(s))."))
+        create_notification(
+            db,
+            user.id,
+            title=f"Application submitted: {job.company_name}",
+            message=f"{job.job_title} verified ({existing.confirmation_ref}) and synced to Excel.",
+            category="success",
+            meta={"application_id": existing.id},
+        )
+    elif outcome == "manual_action_required":
+        existing.status = "Under Review"
+        existing.automation_state = "manual_action_required"
+        existing.manual_reason = result["message"]
+        existing.notes = result["message"]
+        db.commit()
+        db.refresh(existing)
+        steps.append(_step("Save to database", "passed", f"Paused as manual_action_required (not marked Applied, not exported to Excel)."))
+    else:
+        existing.status = "Application Failed"
+        existing.automation_state = "failed"
+        existing.manual_reason = result["message"]
+        existing.notes = result["message"]
+        db.commit()
+        db.refresh(existing)
+        steps.append(_step("Save to database", "passed", "Recorded failure status (not exported to Excel as Applied)."))
+
+    log_audit(
+        db,
+        user.id,
+        "automation",
+        f"apply_now_{outcome}",
+        "application",
+        str(existing.id),
+        level="info" if outcome == "submitted" else "warning",
+        details={
+            "job_id": job.id,
+            "portal": job.portal,
+            "company": job.company_name,
+            "error_code": result.get("error_code", ""),
+            "confirmation_ref": result.get("confirmation_ref", ""),
+        },
+    )
+
+    return {
+        "outcome": outcome,
+        "error_code": result.get("error_code", ""),
+        "message": result["message"],
+        "confirmation_ref": result.get("confirmation_ref", ""),
+        "missing_fields": result.get("missing_fields", []),
+        "application_id": existing.id,
+        "status": existing.status,
+        "synced_to_excel": existing.synced_to_excel,
+        "steps": steps,
+    }

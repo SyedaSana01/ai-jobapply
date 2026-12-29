@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.auth_routes import router as auth_router
 from app.api.core_routes import router as core_router
 from app.api.tracker_routes import router as tracker_router
+from app.api.test_portal import router as test_portal_router
 from app.core.config import get_settings
 from app.db.database import init_db
 from app.services.scheduler import start_scheduler, stop_scheduler
@@ -43,6 +44,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(core_router)
 app.include_router(tracker_router)
+app.include_router(test_portal_router)
 
 
 from pathlib import Path

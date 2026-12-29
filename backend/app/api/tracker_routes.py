@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -31,13 +31,16 @@ from app.db.schemas import (
 from sqlalchemy.exc import SQLAlchemyError
 from app.services.automation import (
     confirm_application_submission,
+    execute_real_application,
     log_audit,
     queue_job_application,
     retry_application_readiness,
     run_automation_batch,
 )
+from app.services.dedup import compute_dedup_hash
 from app.services.excel_tracker import ALL_STATUSES, create_daily_backup, list_backups, sync_user_workbook
 from app.services.notifications import create_notification
+from app.services.playwright_adapter import get_playwright_status
 from app.services.scheduler import sync_user_schedule
 
 router = APIRouter(prefix="/api", tags=["Dashboard, Automation, Excel & Scheduler"])
@@ -377,6 +380,133 @@ def list_automation_runs(user: User = Depends(get_current_user), db: Session = D
         }
         for r in runs
     ]
+
+
+@router.post("/applications/apply-now")
+def apply_now(
+    payload: dict,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    job_id = payload.get("job_id")
+    if not job_id:
+        raise HTTPException(status_code=400, detail="job_id is required.")
+    job = db.query(JobListing).filter(JobListing.id == int(job_id), JobListing.user_id == user.id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job ID {job_id} was not found in your workspace.")
+    return execute_real_application(db, user, job)
+
+
+@router.post("/automation/seed-test-job")
+def seed_controlled_test_job(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create or return a safe sandbox job pointing to the built-in /test-apply portal."""
+    base_url = str(request.base_url).rstrip("/")
+    # Cloud Run terminates TLS at load balancer; honor x-forwarded-proto
+    fwd_proto = request.headers.get("x-forwarded-proto")
+    if fwd_proto == "https" and base_url.startswith("http://"):
+        base_url = "https://" + base_url[len("http://"):]
+    test_url = f"{base_url}/test-apply"
+    dh = compute_dedup_hash("AI JobApply Sandbox", "Junior Data Analyst (Sandbox Test Role)", test_url)
+
+    existing = db.query(JobListing).filter(JobListing.user_id == user.id, JobListing.dedup_hash == dh).first()
+    if existing:
+        existing.application_url = test_url
+        existing.automation_eligibility = "permitted"
+        db.commit()
+        db.refresh(existing)
+        return {"id": existing.id, "job_title": existing.job_title, "company_name": existing.company_name, "application_url": existing.application_url}
+
+    job = JobListing(
+        user_id=user.id,
+        dedup_hash=dh,
+        portal="Sandbox Test Portal",
+        external_id="sandbox-test-apply-001",
+        company_name="AI JobApply Sandbox",
+        job_title="Junior Data Analyst (Sandbox Test Role)",
+        salary_raw="Sandbox Test (No Real Employer)",
+        location="Remote",
+        work_mode="Remote",
+        employment_type="Full-time",
+        experience_required="Fresher / 0-1 years",
+        description="Controlled local/live test form with Name, Email, Phone, Experience dropdown, Resume upload, and Confirmation page.",
+        application_url=test_url,
+        posting_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        easy_apply=True,
+        is_fresher_friendly=True,
+        application_simplicity="Easy Apply",
+        automation_eligibility="permitted",
+        relevance_score=100.0,
+        is_mock_data=True,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    log_audit(db, user.id, "automation", "sandbox_test_job_created", "job", str(job.id), details={"url": test_url})
+    return {"id": job.id, "job_title": job.job_title, "company_name": job.company_name, "application_url": job.application_url}
+
+
+@router.get("/automation/monitor")
+def get_automation_monitor(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    total_jobs = db.query(JobListing).filter(JobListing.user_id == user.id, JobListing.is_duplicate == False).count()  # noqa: E712
+    matching_jobs = db.query(JobListing).filter(
+        JobListing.user_id == user.id,
+        JobListing.is_duplicate == False,  # noqa: E712
+        JobListing.is_excluded == False,  # noqa: E712
+        JobListing.relevance_score >= 45,
+    ).count()
+    apps = db.query(Application).filter(Application.user_id == user.id).all()
+    sched = db.query(SchedulerConfig).filter(SchedulerConfig.user_id == user.id).first()
+    last_run = (
+        db.query(AutomationRun)
+        .filter(AutomationRun.user_id == user.id)
+        .order_by(AutomationRun.started_at.desc())
+        .first()
+    )
+    logs = (
+        db.query(AuditLog)
+        .filter(AuditLog.user_id == user.id)
+        .order_by(AuditLog.created_at.desc())
+        .limit(40)
+        .all()
+    )
+    pw = get_playwright_status()
+    return {
+        "engine_status": "operational",
+        "active_engine": "http_multipart_form_automation",
+        "playwright": pw,
+        "worker_status": "in_process_apscheduler_running" if (sched and sched.enabled) else "standby",
+        "deployment_note": (
+            "Cloud Run Starter Tier runs an in-process scheduler inside a single scale-to-zero instance "
+            "(--max=1). For guaranteed 24/7 background execution independent of idle scale-down, upgrade "
+            "and move the worker to Cloud Run Jobs / Cloud Tasks or Celery + Redis with managed PostgreSQL."
+        ),
+        "metrics": {
+            "jobs_discovered": total_jobs,
+            "matching_jobs": matching_jobs,
+            "in_progress": sum(1 for a in apps if a.automation_state in ("queued", "in_progress", "pending")),
+            "submitted": sum(1 for a in apps if a.automation_state == "submitted"),
+            "failed": sum(1 for a in apps if a.automation_state == "failed" or a.status == "Application Failed"),
+            "manual_action_required": sum(1 for a in apps if a.automation_state == "manual_action_required"),
+        },
+        "last_execution": last_run.started_at.isoformat() if last_run and last_run.started_at else None,
+        "next_scheduled_execution": sched.next_run_at.isoformat() if sched and sched.next_run_at else None,
+        "daily_target": sched.daily_target if sched else 50,
+        "activity_log": [
+            {
+                "id": l.id,
+                "timestamp": l.created_at.isoformat() if l.created_at else None,
+                "category": l.category,
+                "action": l.action,
+                "level": l.level,
+                "details": l.details or {},
+            }
+            for l in logs
+        ],
+    }
 
 
 # --- Excel Reports ---

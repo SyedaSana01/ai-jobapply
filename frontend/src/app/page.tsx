@@ -18,6 +18,7 @@ import {
   Briefcase,
   Menu,
   X,
+  Activity,
 } from "lucide-react";
 import { apiFetch, clearToken, getToken } from "@/lib/api";
 import AuthGate from "@/components/AuthGate";
@@ -26,6 +27,7 @@ import DiscoveryView from "@/components/views/DiscoveryView";
 import PreferencesView from "@/components/views/PreferencesView";
 import PortalsView from "@/components/views/PortalsView";
 import AutomationView from "@/components/views/AutomationView";
+import MonitorView from "@/components/views/MonitorView";
 import ResumesView from "@/components/views/ResumesView";
 import TrackerView from "@/components/views/TrackerView";
 import ExcelView from "@/components/views/ExcelView";
@@ -38,6 +40,7 @@ const NAV_ITEMS = [
   { id: "preferences", label: "Job Preferences", icon: SlidersHorizontal },
   { id: "portals", label: "Job Portals", icon: Globe },
   { id: "automation", label: "Application Automation", icon: Bot },
+  { id: "monitor", label: "Automation Monitor", icon: Activity },
   { id: "resumes", label: "Resume Manager", icon: FileText },
   { id: "tracker", label: "Application Tracker", icon: ClipboardList },
   { id: "excel", label: "Excel Reports", icon: FileSpreadsheet },
@@ -193,6 +196,7 @@ export default function HomePage() {
           {tab === "preferences" && <PreferencesView />}
           {tab === "portals" && <PortalsView />}
           {tab === "automation" && <AutomationView />}
+          {tab === "monitor" && <MonitorView />}
           {tab === "resumes" && <ResumesView />}
           {tab === "tracker" && <TrackerView />}
           {tab === "excel" && <ExcelView />}
